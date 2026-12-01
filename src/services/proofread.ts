@@ -1,7 +1,8 @@
 // AI Proofread for the pre-finalise Review Report.
 //
 // - runProofread()          one /transcribe/proofread call per room, a few in parallel, with progress
-// - applySuggestionToReport() writes an accepted suggestion back into report_data
+// - applySuggestionToReport() writes an accepted suggestion back into report_data (a
+//   'move_to_condition' takes wording out of a description box and adds it to the condition)
 // - a per-inspection session (module memory, so it outlives the Review screen being closed or left)
 //   keeps open suggestions, remembers which rooms were already checked and what the clerk dismissed,
 //   so re-opening Review and "Proofread again" only pay for rooms whose text actually changed
@@ -11,8 +12,10 @@
 
 import { api } from './api'
 
-export type ProofreadKind = 'spelling' | 'mistranscription' | 'grammar' | 'wording'
-export type ProofreadField = 'description' | 'condition' | 'sub_label' | 'sub_cond'
+export type ProofreadKind = 'spelling' | 'mistranscription' | 'grammar' | 'wording' | 'move_to_condition'
+export type ProofreadField =
+  | 'description' | 'condition' | 'sub_label' | 'sub_cond'
+  | 'locationSerial' | 'notes' | 'cleanlinessNotes'   // fixed sections only
 
 export type ProofreadSuggestion = {
   id: string
@@ -21,7 +24,7 @@ export type ProofreadSuggestion = {
   itemName: string
   field: ProofreadField
   original: string   // snippet, not the whole field
-  suggested: string
+  suggested: string  // its replacement; for a move, the text to add to the condition
   kind: ProofreadKind
   reason: string
   decision?: 'accepted' | 'dismissed'   // unset while still open; actioned ones stay listed
@@ -37,16 +40,19 @@ export type ProofreadDecision = {
   decision: 'accepted' | 'dismissed'
 }
 
-// Structural subset of the Review screen's room/item types.
+// Structural subset of the Review screen's room/item types. Fixed sections are passed the same way.
 export type ProofreadRoom = {
   name: string
   sectionKey: string
+  sectionType?: string   // fixed sections: 'keys', 'meter_readings' ...; unset for rooms
   items: Array<{
     itemId: string
     label: string
     desc: string
     cond: string
+    noCondition?: boolean   // template item with no condition box: nothing can be moved into it
     subs: Array<{ subId: string; label: string; cond: string }>
+    extraText?: Record<string, string>   // fixed sections' other text fields
   }>
 }
 
@@ -66,6 +72,7 @@ export type ProofreadSession = {
   status: ProofreadStatus
   checked: Record<string, string>
   dismissed: string[]               // suggestionKey()s the clerk dismissed - never show these again
+  flagsDismissed: string[]          // empty-item and fixed-section check cards the clerk dismissed
 }
 
 const sessions = new Map<number, ProofreadSession>()
@@ -73,7 +80,7 @@ const sessions = new Map<number, ProofreadSession>()
 export function getSession(inspectionId: number): ProofreadSession {
   let s = sessions.get(inspectionId)
   if (!s) {
-    s = { suggestions: {}, status: null, checked: {}, dismissed: [] }
+    s = { suggestions: {}, status: null, checked: {}, dismissed: [], flagsDismissed: [] }
     sessions.set(inspectionId, s)
   }
   return s
@@ -139,6 +146,7 @@ export function reconcileSuggestions(
       let text = ''
       if (sg.field === 'description') text = item.desc
       else if (sg.field === 'condition') text = item.cond
+      else if (sg.field !== 'sub_label' && sg.field !== 'sub_cond') text = item.extraText?.[sg.field] || ''
       else {
         const sub = item.subs.find(x => x.subId === sg.subId)
         if (!sub) return false
@@ -161,11 +169,13 @@ function roomPayload(room: ProofreadRoom) {
       name: it.label,
       description: it.desc || '',
       condition: it.cond || '',
+      ...(it.extraText || {}),
       subs: it.subs
         .map(s => ({ id: s.subId, description: s.label === NO_LABEL ? '' : s.label, condition: s.cond || '' }))
         .filter(s => s.id && (s.description.trim() || s.condition.trim())),
     }))
-    .filter(it => it.description.trim() || it.condition.trim() || it.subs.length)
+    .filter(it => it.description.trim() || it.condition.trim() || it.subs.length
+      || Object.values(room.items.find(x => x.itemId === it.id)?.extraText || {}).some(v => v.trim()))
   return items
 }
 
@@ -213,9 +223,13 @@ export async function runProofread(
         result.calls++
         const res = await api.proofreadRoom({
           inspectionId, roomName: job.room.name, isCheckOut, items: job.items,
+          sectionType: job.room.sectionType || 'room',
+          supportsMoves: true,   // older app builds can't apply a move, so the server sends them only on request
         })
         const suggestions: ProofreadSuggestion[] = (res.data?.suggestions || [])
           .filter((sg: ProofreadSuggestion) => !dismissed.has(suggestionKey(sg)))
+          .filter((sg: ProofreadSuggestion) => !(sg.kind === 'move_to_condition' && !sg.subId
+            && job.room.items.find(it => it.itemId === sg.itemId)?.noCondition))
           .map((sg: ProofreadSuggestion) => ({ ...sg, id: `${run}:${sg.id}` }))
         if (suggestions.length) result.bySection[job.room.sectionKey] = suggestions
         else delete result.bySection[job.room.sectionKey]
@@ -242,6 +256,80 @@ export function replaceSnippet(text: any, from: string, to: string): string | nu
   return i === -1 ? null : text.slice(0, i) + to + text.slice(i + from.length)
 }
 
+// ── Moving condition wording out of a description ───────────────────────────
+
+// The wording as it should read in the condition box (matches the server's tidy-up).
+export function movedText(snippet: string): string {
+  const t = snippet
+    .replace(/^[\s,;:.\-–—]+|[\s,;:.\-–—]+$/g, '')
+    .replace(/^(?:and|but|with)\b\s*/i, '')
+  return t ? t[0].toUpperCase() + t.slice(1) : ''
+}
+
+// `text` without the snippet, tidying only the punctuation left dangling where it was cut.
+// null if the field doesn't contain it.
+export function removeSnippet(text: any, snippet: string): string | null {
+  if (typeof text !== 'string') return null
+  const i = text.indexOf(snippet)
+  if (i === -1) return null
+  const before = text.slice(0, i).replace(/(?:[ \t]|[,;:\-–—]|\b(?:and|but|with)\b)+$/i, '')
+  const after = text.slice(i + snippet.length).replace(/^(?:[ \t]|[,;:.\-–—]|(?:and|but)\b)+/i, '')
+  const sameLine = !!before && !before.endsWith('\n') && !!after && !after.startsWith('\n')
+  const joiner = !sameLine ? '' : /[.!?]$/.test(before) ? ' ' : ', '
+  return (before + joiner + after).replace(/\n[ \t]*(?=\n)/g, '').trim()
+}
+
+// Adds wording as its own line, unless the condition already has that line.
+export function appendLine(text: any, line: string): string {
+  const existing = typeof text === 'string' ? text.replace(/\s+$/, '') : ''
+  if (!existing) return line
+  const norm = (l: string) => l.trim().toLowerCase().replace(/[.\s]+$/, '')
+  return existing.split('\n').some(l => norm(l) === norm(line)) ? existing : `${existing}\n${line}`
+}
+
+// Takes the wording out of the description (or sub-item description) and adds it to the matching
+// condition. Both halves happen or neither does.
+function applyMove(blobs: any[], s: ProofreadSuggestion): boolean {
+  const sources: any[] = s.subId
+    ? blobs.map(b => (b._subs || []).find((x: any) => String(x?._sid) === s.subId)).filter(Boolean)
+    : blobs
+  const keys = s.subId ? ['description', 'label'] : ['description']
+  let source: any = null
+  for (const src of sources) {
+    for (const k of keys) {
+      const next = removeSnippet(src[k], s.original)
+      if (next === null) continue
+      src[k] = next
+      source = src
+      break
+    }
+  }
+  if (!source) return false
+  // Write where the Review screen reads the condition from: the last blob that has one (the _extra
+  // entry wins over the keyed row), otherwise the item's row / the sub-item it came from.
+  const withCondition = sources.filter(b => typeof b.condition === 'string')
+  const dest = withCondition[withCondition.length - 1] || (s.subId ? source : sources[0])
+  dest.condition = appendLine(dest.condition, s.suggested)
+  return true
+}
+
+// After one suggestion is accepted, keeps the item's other open ones applicable: a text fix is
+// carried into a pending move of the same wording, and a pending fix inside moved wording follows
+// it into the condition.
+export function retargetSuggestions(list: ProofreadSuggestion[], accepted: ProofreadSuggestion): ProofreadSuggestion[] {
+  return list.map(s => {
+    if (s.decision || s.id === accepted.id || s.itemId !== accepted.itemId || s.subId !== accepted.subId) return s
+    if (s.field !== accepted.field) return s
+    if (accepted.kind === 'move_to_condition') {
+      if (s.kind === 'move_to_condition' || !accepted.original.includes(s.original)) return s
+      return { ...s, field: s.field === 'sub_label' ? 'sub_cond' as const : 'condition' as const }
+    }
+    if (s.kind !== 'move_to_condition') return s
+    const original = replaceSnippet(s.original, accepted.original, accepted.suggested)
+    return original === null ? s : { ...s, original, suggested: movedText(original) }
+  })
+}
+
 function patchKeys(blob: any, keys: string[], from: string, to: string): boolean {
   for (const k of keys) {
     const next = replaceSnippet(blob?.[k], from, to)
@@ -254,7 +342,18 @@ function patchKeys(blob: any, keys: string[], from: string, to: string): boolean
 // mirroring how the Review screen merges them — so patch whichever holds the text.
 export function applySuggestionToReport(
   rd: any, sectionKey: string, s: ProofreadSuggestion, isCheckOut: boolean,
+  // Fixed sections: the text on screen, which may be a default from the section settings that
+  // report_data doesn't hold yet
+  shown?: string,
 ): boolean {
+  if (shown !== undefined && rd && !rd[sectionKey]?.[s.itemId]?.[s.field]
+      && !(rd[sectionKey]?._extra || []).some((e: any) => String(e?._eid) === s.itemId && e[s.field])) {
+    const next = replaceSnippet(shown, s.original, s.suggested)
+    if (next === null) return false
+    if (!rd[sectionKey]) rd[sectionKey] = {}
+    rd[sectionKey][s.itemId] = { ...(rd[sectionKey][s.itemId] || {}), [s.field]: next }
+    return true
+  }
   const sec = rd?.[sectionKey]
   if (!sec) return false
   const blobs: any[] = []
@@ -264,12 +363,17 @@ export function applySuggestionToReport(
   }
   const condKeys = isCheckOut ? ['checkOutCondition', 'condition'] : ['condition']
 
+  // Check-out descriptions come from the check-in report and are never rearranged.
+  if (s.kind === 'move_to_condition') return !isCheckOut && applyMove(blobs, s)
+
   let changed = false
   for (const blob of blobs) {
     if (s.field === 'description') {
       changed = patchKeys(blob, ['description'], s.original, s.suggested) || changed
     } else if (s.field === 'condition') {
       changed = patchKeys(blob, condKeys, s.original, s.suggested) || changed
+    } else if (s.field !== 'sub_label' && s.field !== 'sub_cond') {
+      changed = patchKeys(blob, [s.field], s.original, s.suggested) || changed
     } else {
       const sub = (blob._subs || []).find((x: any) => String(x?._sid) === s.subId)
       if (!sub) continue

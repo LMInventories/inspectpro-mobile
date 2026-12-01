@@ -14,10 +14,18 @@ import { useInspectionStore } from '../stores/inspectionStore'
 import { updateLocalStatus, updateInspectionServerStatus, markFinalised, unmarkFinalised, updateLocalTypistMode, updateLocalCameraOption, getLocalInspection } from '../services/database'
 import { api } from '../services/api'
 import {
-  runProofread, applySuggestionToReport, replaceSnippet, queueDecision, flushDecisions,
+  runProofread, applySuggestionToReport, queueDecision, flushDecisions,
   getSession, clearSession, reconcileSuggestions, suggestionKey, openCount, carryDecisions,
+  retargetSuggestions,
   type ProofreadSuggestion, type ProofreadStatus,
 } from '../services/proofread'
+import { findEmpty, deleteEmpty, emptyKey, isSubTarget, type EmptyTarget } from '../services/emptyItems'
+import { isRoomTranscribing } from '../services/roomTranscription'
+import {
+  buildFixedSections, loadFixedSections, loadPreviousReport, fixedRows, fixedValues, fixedIssues,
+  fieldsFor, readFixed,
+  type FixedSection, type FixedIssue,
+} from '../services/fixedSections'
 import { SyncProgress } from '../services/syncService'
 import { useSyncStore } from '../stores/syncStore'
 import { useAuthStore } from '../stores/authStore'
@@ -30,8 +38,23 @@ type Nav = StackNavigationProp<RootStackParamList, 'PropertyOverview'>
 type Route = RouteProp<RootStackParamList, 'PropertyOverview'>
 
 type ReviewSub  = { label: string; cond: string; subId: string }
-type ReviewItem = { label: string; desc: string; cond: string; isEmpty: boolean; subs: ReviewSub[]; photos: string[]; itemId: string }
-type ReviewRoom  = { name: string; sectionKey: string; templateSectionId?: number; overviewPhotos: string[]; items: ReviewItem[] }
+type ReviewItem = {
+  label: string; desc: string; cond: string; subs: ReviewSub[]; photos: string[]; itemId: string
+  isEmpty: boolean            // nothing recorded at all
+  empties: EmptyTarget[]      // the item itself, or its empty sub-items: offered Delete / Edit / Dismiss
+  noCondition?: boolean
+  // Fixed-section rows only
+  fields?: Array<{ key: string; label: string; value: string }>
+  extraText?: Record<string, string>
+  issues?: FixedIssue[]
+}
+type ReviewRoom  = {
+  name: string; sectionKey: string; templateSectionId?: number; overviewPhotos: string[]; items: ReviewItem[]
+  fixed?: FixedSection; sectionType?: string   // set for fixed sections
+}
+
+const issueKey = (sectionKey: string, itemId: string, issue: FixedIssue) =>
+  [sectionKey, itemId, issue.code, issue.message].join('\u0001')
 
 // Where a proofread card lands, below the top of the list, when jumped to with the arrows. Leaves
 // the item's wording visible above it, and puts the next card's arrows in the same spot each time.
@@ -73,6 +96,11 @@ export default function PropertyOverviewScreen() {
   // Seeded from the per-inspection session so suggestions survive leaving and re-opening Review.
   const [pfSuggestions, setPfSuggestions] = useState<Record<string, ProofreadSuggestion[]>>(() => getSession(inspectionId).suggestions)
   const [pfStatus, setPfStatus] = useState<ProofreadStatus>(() => getSession(inspectionId).status)
+  // Empty-item and fixed-section check cards the clerk dismissed
+  const [flagsDismissed, setFlagsDismissed] = useState<string[]>(() => getSession(inspectionId).flagsDismissed)
+  const [fixedSections, setFixedSections] = useState<FixedSection[]>([])
+  // The report this one was started from, for the fixed-section comparisons
+  const [previousReport, setPreviousReport] = useState<any>(null)
   // Used by the up/down arrows on each suggestion
   const rvScrollRef = useRef<ScrollView>(null)
   const rvContentRef = useRef<View>(null)
@@ -100,7 +128,16 @@ export default function PropertyOverviewScreen() {
     const sess = getSession(inspectionId)
     sess.suggestions = pfSuggestions
     sess.status = pfStatus
-  }, [inspectionId, pfSuggestions, pfStatus])
+    sess.flagsDismissed = flagsDismissed
+  }, [inspectionId, pfSuggestions, pfStatus, flagsDismissed])
+
+  useEffect(() => {
+    let cancelled = false
+    const local = getLocalInspection(inspectionId)
+    loadFixedSections(local).then(sections => { if (!cancelled) setFixedSections(sections) })
+    loadPreviousReport(local).then(previous => { if (!cancelled) setPreviousReport(previous) })
+    return () => { cancelled = true }
+  }, [inspectionId])
 
   // Re-checked on focus (not just mount) so returning from the floor plan
   // image screen after adding an image immediately flips "Create Floorplan"
@@ -281,8 +318,7 @@ export default function PropertyOverviewScreen() {
   const clientEmail = (inspection as any).client_email_override || (inspection as any).client?.email || null
   const tenantEmail = (inspection as any).tenant_email || null
 
-  function openReview() {
-    const rd = inspection.report_data ? JSON.parse(inspection.report_data) : {}
+  function buildReviewRooms(rd: any): ReviewRoom[] {
     const isCheckOut = inspection.inspection_type === 'check_out'
     const template = (inspection as any).template
 
@@ -303,6 +339,63 @@ export default function PropertyOverviewScreen() {
       })).filter((s: ReviewSub) => s.label || s.cond)
     }
 
+    const buildItem = (sectionKey: string, itemId: string, label: string, data: any): ReviewItem => {
+      const empties = findEmpty(rd, sectionKey, itemId)
+      return {
+        label, itemId,
+        desc: !isCheckOut ? (data?.description || '') : '',
+        cond: getCond(data),
+        subs: buildSubs(data),
+        photos: data?._photos || [],
+        isEmpty: empties.some(t => !isSubTarget(t)),
+        empties,
+      }
+    }
+
+    // Check-out "Additional Items" that were added but never filled in. Filled ones aren't
+    // listed on this screen, so only the empty ones are added.
+    const emptyAdditional = (sectionKey: string): ReviewItem[] =>
+      ((rd[sectionKey]?._customItems || []) as any[])
+        .filter(ci => ci?._cid)
+        .map(ci => buildItem(sectionKey, String(ci._cid), 'Additional Item', rd[sectionKey][ci._cid]))
+        .filter(it => it.isEmpty)
+
+    // Fixed sections come first, as on the room list
+    const hiddenFixed: string[] = rd['_hiddenFixed'] || []
+    const sections = fixedSections.length ? fixedSections
+      : buildFixedSections((inspection as any).fixedSections || [])
+    const fixed: ReviewRoom[] = sections
+      .filter(section => !hiddenFixed.includes(section.sectionKey))
+      .map(section => ({
+        name: section.name,
+        sectionKey: section.sectionKey,
+        sectionType: section.type,
+        fixed: section,
+        overviewPhotos: [],
+        items: fixedRows(section, rd).map(row => {
+          const values = fixedValues(section, row, rd)
+          const photos: string[] = rd[section.sectionKey]?.[row.itemId]?._photos || []
+          // A row that prints a default from the section settings isn't empty
+          const empties = Object.keys(row.defaults).length ? []
+            : findEmpty(rd, section.sectionKey, row.itemId).map(t => ({ ...t, isFixed: true }))
+          const isEmpty = empties.some(t => !isSubTarget(t))
+          return {
+            label: row.label, itemId: row.itemId, photos, subs: [], empties, isEmpty, noCondition: true,
+            desc: values.description || '',
+            cond: values.condition || '',
+            extraText: Object.fromEntries(['locationSerial', 'notes', 'cleanlinessNotes']
+              .filter(k => k in values).map(k => [k, values[k]])),
+            fields: fieldsFor(section.type).map(f => ({ ...f, value: values[f.key] || '' })),
+            issues: isEmpty ? [] : fixedIssues(section.type, values, {
+              photos: photos.length,
+              previous: Object.fromEntries(fieldsFor(section.type).map(f =>
+                [f.key, readFixed(previousReport?.[section.sectionKey], row.itemId, f.key)])),
+            }),
+          }
+        }),
+      }))
+      .filter(section => section.items.length > 0)
+
     // Collect all rooms into a Map so we can apply _roomOrder afterwards,
     // mirroring the buildOrderedRooms() logic in RoomSelectionScreen.
     const roomMap = new Map<string, ReviewRoom>()
@@ -320,23 +413,18 @@ export default function PropertyOverviewScreen() {
 
       for (const item of (section.items || [])) {
         if (deleted.has(String(item.id))) continue
-        const iid      = String(item.id)
-        const itemData = rd[key]?.[iid]
-        const cond     = getCond(itemData)
-        const desc     = !isCheckOut ? (itemData?.description || '') : ''
-        const subs     = buildSubs(itemData)
-        const photos: string[] = itemData?._photos || []
-        items.push({ label: item.name || item.label || '', desc, cond, isEmpty: !cond && !subs.length, subs, photos, itemId: iid })
+        const iid = String(item.id)
+        items.push({
+          ...buildItem(key, iid, item.name || item.label || '', rd[key]?.[iid]),
+          noCondition: item.requires_condition === false,
+        })
       }
       for (const extra of (rd[key]?._extra || [])) {
         if (!extra._eid || deleted.has(String(extra._eid))) continue
-        const merged   = { ...(rd[key]?.[extra._eid] || {}), ...extra }
-        const cond     = getCond(merged)
-        const desc     = !isCheckOut ? (merged.description || '') : ''
-        const subs     = buildSubs(merged)
-        const photos: string[] = merged?._photos || []
-        items.push({ label: extra.name || extra.label || 'Added item', desc, cond, isEmpty: !cond && !subs.length, subs, photos, itemId: String(extra._eid) })
+        const merged = { ...(rd[key]?.[extra._eid] || {}), ...extra }
+        items.push(buildItem(key, String(extra._eid), extra.name || extra.label || 'Added item', merged))
       }
+      items.push(...emptyAdditional(key))
       const overviewPhotos: string[] = rd[key]?._overview?._photos || []
       if (items.length > 0) roomMap.set(key, { name: displayName, sectionKey: key, templateSectionId: section.id, overviewPhotos, items })
     }
@@ -350,12 +438,9 @@ export default function PropertyOverviewScreen() {
       for (const extra of (rd[cr.key]?._extra || [])) {
         if (!extra._eid || deleted.has(String(extra._eid))) continue
         const merged = { ...(rd[cr.key]?.[extra._eid] || {}), ...extra }
-        const cond   = getCond(merged)
-        const desc   = !isCheckOut ? (merged.description || '') : ''
-        const subs   = buildSubs(merged)
-        const photos: string[] = merged?._photos || []
-        items.push({ label: extra.name || extra.label || 'Added item', desc, cond, isEmpty: !cond && !subs.length, subs, photos, itemId: String(extra._eid) })
+        items.push(buildItem(cr.key, String(extra._eid), extra.name || extra.label || 'Added item', merged))
       }
+      items.push(...emptyAdditional(cr.key))
       const overviewPhotos: string[] = rd[cr.key]?._overview?._photos || []
       if (items.length > 0) roomMap.set(cr.key, { name: roomNames[cr.key] ?? cr.name ?? 'Room', sectionKey: cr.key, overviewPhotos, items })
     }
@@ -376,6 +461,11 @@ export default function PropertyOverviewScreen() {
       if (!seen.has(cr.key) && roomMap.has(cr.key)) rooms.push(roomMap.get(cr.key)!)
     }
 
+    return [...fixed, ...rooms]
+  }
+
+  function openReview() {
+    const rooms = buildReviewRooms(inspection.report_data ? JSON.parse(inspection.report_data) : {})
     setReviewRooms(rooms)
     // Keep earlier proofread suggestions the clerk hasn't actioned. Only drop the ones the report
     // has since made impossible to apply (room/item gone, or the flagged wording was edited away).
@@ -392,8 +482,9 @@ export default function PropertyOverviewScreen() {
       inspectionId,
       sectionKey: room.sectionKey,
       sectionName: room.name,
-      sectionType: 'room',
-      templateSectionId: room.templateSectionId,
+      ...(room.fixed
+        ? { sectionType: 'fixed', fixedSectionData: JSON.stringify(room.fixed) }
+        : { sectionType: 'room', templateSectionId: room.templateSectionId }),
       focusItemKey: itemId,
       focusSubId: subId,
     })
@@ -451,28 +542,23 @@ export default function PropertyOverviewScreen() {
     const fresh = getLocalInspection(inspectionId)
     const rd = fresh?.report_data ? JSON.parse(fresh.report_data) : {}
     const isCheckOut = inspection.inspection_type === 'check_out'
-    if (!applySuggestionToReport(rd, room.sectionKey, s, isCheckOut)) {
+    // Fixed sections keep their text in the same fields whatever the inspection type
+    const item = room.items.find(it => it.itemId === s.itemId)
+    const shown = room.fixed ? item?.fields?.find(f => f.key === s.field)?.value ?? '' : undefined
+    if (!applySuggestionToReport(rd, room.sectionKey, s, !room.fixed && isCheckOut, shown)) {
       removeSuggestion(room.sectionKey, s.id)
       Alert.alert('Text has changed', 'That wording is no longer in the report. Tap the item to edit it manually.')
       return
     }
     setReportData(inspectionId, rd)
-    // Mirror the change in the on-screen review copy
-    setReviewRooms(prev => prev.map(r => r.sectionKey !== room.sectionKey ? r : {
-      ...r,
-      items: r.items.map(it => {
-        if (it.itemId !== s.itemId) return it
-        if (s.field === 'description') return { ...it, desc: replaceSnippet(it.desc, s.original, s.suggested) ?? it.desc }
-        if (s.field === 'condition') return { ...it, cond: replaceSnippet(it.cond, s.original, s.suggested) ?? it.cond }
-        return {
-          ...it,
-          subs: it.subs.map(sub => sub.subId !== s.subId ? sub : s.field === 'sub_label'
-            ? { ...sub, label: replaceSnippet(sub.label, s.original, s.suggested) ?? sub.label }
-            : { ...sub, cond: replaceSnippet(sub.cond, s.original, s.suggested) ?? sub.cond }),
-        }
-      }),
-    }))
+    // Redraw from the updated report, keeping the item's other suggestions applicable
+    const rooms = buildReviewRooms(rd)
+    setReviewRooms(rooms)
+    // Mark it first: reconciling drops open suggestions whose wording has gone, which this one's has
     markSuggestion(room.sectionKey, s.id, 'accepted')
+    setPfSuggestions(prev => reconcileSuggestions(rooms, {
+      ...prev, [room.sectionKey]: retargetSuggestions(prev[room.sectionKey] || [], s),
+    }))
     logDecision(room, s, 'accepted')
   }
 
@@ -482,21 +568,77 @@ export default function PropertyOverviewScreen() {
     logDecision(room, s, 'dismissed')
   }
 
-  // Finalising is never blocked — but if proofread couldn't run, or suggestions are still
-  // open, say so first so the clerk can choose.
+  // ── Empty items and fixed-section checks ────────────────────────────────────
+  // Nothing is removed unless the clerk taps Delete and confirms it.
+  function openEmptyCount(): number {
+    return reviewRooms.reduce((n, r) => n + r.items.reduce(
+      (m, it) => m + it.empties.filter(t => !flagsDismissed.includes(emptyKey(r.sectionKey, t))).length, 0), 0)
+  }
+
+  function openIssues(room: ReviewRoom, item: ReviewItem): FixedIssue[] {
+    return (item.issues || []).filter(i => !flagsDismissed.includes(issueKey(room.sectionKey, item.itemId, i)))
+  }
+
+  function openIssueCount(): number {
+    return reviewRooms.reduce((n, r) => n + r.items.reduce((m, it) => m + openIssues(r, it).length, 0), 0)
+  }
+
+  function confirmDeleteEmpty(room: ReviewRoom, item: ReviewItem, target: EmptyTarget) {
+    // A running transcription may be about to fill it, and a deleted item would swallow the text.
+    const busy = () => {
+      if (!isRoomTranscribing(inspectionId, room.sectionKey)) return false
+      Alert.alert('Still transcribing', `${room.name} is still being transcribed. Try again once it has finished.`)
+      return true
+    }
+    if (busy()) return
+    const what = isSubTarget(target) ? `empty sub-item of "${item.label}"` : `"${item.label}"`
+    const photos = target.photos
+      ? `It has ${target.photos} photo${target.photos === 1 ? '' : 's'}, which will be removed from the report too. ` : ''
+    Alert.alert(`Delete ${what}?`, `${photos}This cannot be undone.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete',
+        style: 'destructive',
+        onPress: () => {
+          if (busy()) return
+          const fresh = getLocalInspection(inspectionId)
+          const rd = fresh?.report_data ? JSON.parse(fresh.report_data) : {}
+          const deleted = deleteEmpty(rd, room.sectionKey, target)
+          if (deleted) setReportData(inspectionId, rd)
+          const rooms = buildReviewRooms(rd)
+          setReviewRooms(rooms)
+          setPfSuggestions(prev => reconcileSuggestions(rooms, prev))
+          if (!deleted) Alert.alert('No longer empty', 'This has been filled in since, so it was not deleted.')
+        },
+      },
+    ])
+  }
+
+  // Finalising is never blocked — but if proofread couldn't run, or suggestions or empty items
+  // are still open, say so first so the clerk can choose.
   function handleReviewFinalise() {
     const open = openCount(pfSuggestions)
+    const empty = openEmptyCount()
+    const checks = openIssueCount()
+    const emptyNote = [
+      !empty ? ''
+        : empty === 1 ? '1 empty item not reviewed. It stays in the report unless you delete it.'
+        : `${empty} empty items not reviewed. They stay in the report unless you delete them.`,
+      checks ? `${checks} fixed section check${checks === 1 ? '' : 's'} (meters, keys, alarms ...) not reviewed.` : '',
+    ].filter(Boolean).join('\n\n')
     const go = () => { setShowReview(false); openSignatureFlow() }
     if (pfStatus?.kind === 'offline') {
       Alert.alert(
         'Proofread needs a connection',
-        "This report hasn't been proofread because there's no connection. You can finalise now, or try again later when you have signal.",
+        ["This report hasn't been proofread because there's no connection. You can finalise now, or try again later when you have signal.", emptyNote]
+          .filter(Boolean).join('\n\n'),
         [{ text: 'Back', style: 'cancel' }, { text: 'Finalise anyway', onPress: go }],
       )
-    } else if (open > 0) {
+    } else if (open > 0 || empty > 0 || checks > 0) {
+      const suggestionNote = open ? `${open} proofread suggestion${open === 1 ? '' : 's'} not reviewed.` : ''
       Alert.alert(
-        `${open} proofread suggestion${open === 1 ? '' : 's'} not reviewed`,
-        'You can finalise now, or go back to accept or dismiss them.',
+        'Not everything has been reviewed',
+        [suggestionNote, emptyNote, 'You can finalise now, or go back to review.'].filter(Boolean).join('\n\n'),
         [{ text: 'Back', style: 'cancel' }, { text: 'Finalise anyway', onPress: go }],
       )
     } else {
@@ -504,11 +646,13 @@ export default function PropertyOverviewScreen() {
     }
   }
 
-  // Every suggestion in the order shown on screen, actioned or not.
+  // Every card in the order shown on screen, actioned or not.
   function suggestionOrder(): string[] {
     const order: string[] = []
     for (const room of reviewRooms) {
       for (const item of room.items) {
+        for (const t of item.empties) order.push(emptyKey(room.sectionKey, t))
+        for (const i of item.issues || []) order.push(issueKey(room.sectionKey, item.itemId, i))
         for (const s of pfSuggestions[room.sectionKey] || []) {
           if (s.itemId === item.itemId) order.push(`${room.sectionKey}:${s.id}`)
         }
@@ -544,65 +688,151 @@ export default function PropertyOverviewScreen() {
     )
   }
 
+  // One card: the body on the left, the previous / next arrows on the right.
+  function renderCard(key: string, order: string[], tint: object | false, body: React.ReactNode) {
+    const at = order.indexOf(key)
+    return (
+      <View
+        key={key}
+        ref={el => { if (el) sugRefs.current.set(key, el); else sugRefs.current.delete(key) }}
+        collapsable={false}
+        style={[rvStyles.sugCard, tint]}
+      >
+        <View style={rvStyles.sugBody}>{body}</View>
+        {/* Claims near-misses between the arrows so they don't open the item either */}
+        <View style={rvStyles.sugNav} onStartShouldSetResponder={() => true}>
+          {renderArrow('up', order[at - 1])}
+          {renderArrow('down', order[at + 1])}
+        </View>
+      </View>
+    )
+  }
+
+  function renderEmptyCard(room: ReviewRoom, item: ReviewItem, target: EmptyTarget, order: string[]) {
+    const key = emptyKey(room.sectionKey, target)
+    const dismissed = flagsDismissed.includes(key)
+    const what = isSubTarget(target) ? 'Empty sub-item' : 'Empty item'
+    return renderCard(key, order, dismissed ? rvStyles.sugCardDone : rvStyles.emptyCard, (
+      <>
+        <Text style={rvStyles.sugMeta}>{dismissed ? `✕ Dismissed · ${what}` : `⚠ ${what}`}</Text>
+        {!dismissed && (
+          <>
+            <Text style={rvStyles.sugChange}>
+              Nothing is recorded for this {isSubTarget(target) ? 'sub-item' : 'item'}.
+            </Text>
+            {target.photos > 0 && (
+              <Text style={rvStyles.sugReason}>It has {target.photos} photo{target.photos === 1 ? '' : 's'}.</Text>
+            )}
+            <View style={rvStyles.sugActions}>
+              <TouchableOpacity style={rvStyles.emptyDelete} onPress={() => confirmDeleteEmpty(room, item, target)}>
+                <Text style={rvStyles.sugAcceptText}>Delete</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={rvStyles.sugAccept} onPress={() => goToItem(room, item.itemId, target.subId || undefined)}>
+                <Text style={rvStyles.sugAcceptText}>Edit</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={rvStyles.sugDismiss} onPress={() => setFlagsDismissed(prev => [...prev, key])}>
+                <Text style={rvStyles.sugDismissText}>Dismiss</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        )}
+      </>
+    ))
+  }
+
+  function renderIssueCard(room: ReviewRoom, item: ReviewItem, issue: FixedIssue, order: string[]) {
+    const key = issueKey(room.sectionKey, item.itemId, issue)
+    const dismissed = flagsDismissed.includes(key)
+    return renderCard(key, order, dismissed ? rvStyles.sugCardDone : rvStyles.emptyCard, (
+      <>
+        <Text style={rvStyles.sugMeta}>{dismissed ? '✕ Dismissed · Check' : '⚠ Check'}</Text>
+        <Text style={dismissed ? rvStyles.sugReason : rvStyles.sugChange}>{issue.message}</Text>
+        {!dismissed && (
+          <View style={rvStyles.sugActions}>
+            <TouchableOpacity style={rvStyles.sugAccept} onPress={() => goToItem(room, item.itemId)}>
+              <Text style={rvStyles.sugAcceptText}>Edit</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={rvStyles.sugDismiss} onPress={() => setFlagsDismissed(prev => [...prev, key])}>
+              <Text style={rvStyles.sugDismissText}>Dismiss</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+      </>
+    ))
+  }
+
   function renderSuggestions(room: ReviewRoom, item: ReviewItem, order: string[]) {
     const list = (pfSuggestions[room.sectionKey] || []).filter(s => s.itemId === item.itemId)
-    if (!list.length) return null
-    const FIELD: Record<string, string> = { description: 'Description', condition: 'Condition', sub_label: 'Sub-item', sub_cond: 'Sub-item condition' }
+    if (!list.length && !item.empties.length && !item.issues?.length) return null
+    const FIELD: Record<string, string> = {
+      description: 'Description', condition: 'Condition', sub_label: 'Sub-item', sub_cond: 'Sub-item condition',
+      locationSerial: 'Location / Serial', notes: 'Notes', cleanlinessNotes: 'Notes',
+    }
     return (
       <View style={rvStyles.sugBlock}>
+        {item.empties.map(t => renderEmptyCard(room, item, t, order))}
+        {(item.issues || []).map(i => renderIssueCard(room, item, i, order))}
         {list.map(s => {
-          const key = `${room.sectionKey}:${s.id}`
-          const at = order.indexOf(key)
-          const kind = s.kind === 'mistranscription' ? 'Possible mis-transcription' : s.kind[0].toUpperCase() + s.kind.slice(1)
-          const heading = s.decision === 'accepted' ? '✓ Accepted' : s.decision === 'dismissed' ? '✕ Dismissed' : `✨ ${kind}`
-          return (
-            <View
-              key={s.id}
-              ref={el => { if (el) sugRefs.current.set(key, el); else sugRefs.current.delete(key) }}
-              collapsable={false}
-              style={[rvStyles.sugCard, !!s.decision && rvStyles.sugCardDone]}
-            >
-              <View style={rvStyles.sugBody}>
-                <Text style={rvStyles.sugMeta}>{heading} · {FIELD[s.field]}</Text>
+          const isMove = s.kind === 'move_to_condition'
+          const kind = isMove ? 'Condition in description'
+            : s.kind === 'mistranscription' ? 'Possible mis-transcription' : s.kind[0].toUpperCase() + s.kind.slice(1)
+          const heading = s.decision === 'accepted' ? (isMove ? '✓ Moved' : '✓ Accepted')
+            : s.decision === 'dismissed' ? '✕ Dismissed' : `✨ ${kind}`
+          const field = !isMove ? FIELD[s.field]
+            : s.field === 'sub_label' ? 'Sub-item → Condition' : 'Description → Condition'
+          return renderCard(`${room.sectionKey}:${s.id}`, order, !!s.decision && rvStyles.sugCardDone, (
+            <>
+              <Text style={rvStyles.sugMeta}>{heading} · {field}</Text>
+              {isMove ? (
+                <Text style={rvStyles.sugChange}>Move to condition: <Text style={rvStyles.sugNew}>{s.suggested}</Text></Text>
+              ) : (
                 <Text style={rvStyles.sugChange}>
                   <Text style={rvStyles.sugOld}>{s.original}</Text>{'  →  '}<Text style={rvStyles.sugNew}>{s.suggested}</Text>
                 </Text>
-                {!s.decision && (
-                  <>
-                    {!!s.reason && <Text style={rvStyles.sugReason}>{s.reason}</Text>}
-                    <View style={rvStyles.sugActions}>
-                      <TouchableOpacity style={rvStyles.sugAccept} onPress={() => acceptSuggestion(room, s)}>
-                        <Text style={rvStyles.sugAcceptText}>Accept</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity style={rvStyles.sugDismiss} onPress={() => dismissSuggestion(room, s)}>
-                        <Text style={rvStyles.sugDismissText}>Dismiss</Text>
-                      </TouchableOpacity>
-                    </View>
-                  </>
-                )}
-              </View>
-              {/* Claims near-misses between the arrows so they don't open the item either */}
-              <View style={rvStyles.sugNav} onStartShouldSetResponder={() => true}>
-                {renderArrow('up', order[at - 1])}
-                {renderArrow('down', order[at + 1])}
-              </View>
-            </View>
-          )
+              )}
+              {!s.decision && (
+                <>
+                  {!!s.reason && <Text style={rvStyles.sugReason}>{s.reason}</Text>}
+                  <View style={rvStyles.sugActions}>
+                    <TouchableOpacity style={rvStyles.sugAccept} onPress={() => acceptSuggestion(room, s)}>
+                      <Text style={rvStyles.sugAcceptText}>{isMove ? 'Move' : 'Accept'}</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={rvStyles.sugDismiss} onPress={() => dismissSuggestion(room, s)}>
+                      <Text style={rvStyles.sugDismissText}>Dismiss</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+            </>
+          ))
         })}
       </View>
     )
   }
 
   function renderProofreadBar() {
-    const emptyCount = reviewRooms.reduce((n, r) => n + r.items.reduce(
-      (m, it) => m + (it.isEmpty && !it.subs.length ? 1 : 0) + it.subs.filter(sb => !sb.cond).length, 0), 0)
+    const emptyCount = openEmptyCount()
+    const checkCount = openIssueCount()
+    // Partly filled: something is recorded, but there's no condition
+    const noCondCount = reviewRooms.reduce((n, r) => n + r.items.reduce((m, it) => {
+      if (it.isEmpty) return m
+      const emptySubs = new Set(it.empties.map(t => t.subIndex))
+      return m + (!it.cond && !it.subs.length && !it.noCondition ? 1 : 0)
+        + it.subs.filter((sb, i) => !sb.cond && !emptySubs.has(i)).length
+    }, 0), 0)
     const open = openCount(pfSuggestions)
     const anyActioned = Object.values(pfSuggestions).some(l => l.some(s => s.decision))
     const pct = pfProgress.total ? Math.round((pfProgress.done / pfProgress.total) * 100) : 0
     return (
       <View style={rvStyles.pfBar}>
         {emptyCount > 0 && (
-          <Text style={rvStyles.pfEmpty}>⚠ {emptyCount} item{emptyCount === 1 ? '' : 's'} not filled</Text>
+          <Text style={rvStyles.pfEmpty}>⚠ {emptyCount} empty item{emptyCount === 1 ? '' : 's'}: delete, edit or dismiss below</Text>
+        )}
+        {checkCount > 0 && (
+          <Text style={rvStyles.pfEmpty}>⚠ {checkCount} fixed section check{checkCount === 1 ? '' : 's'} (meters, keys, alarms ...)</Text>
+        )}
+        {noCondCount > 0 && (
+          <Text style={rvStyles.pfEmpty}>⚠ {noCondCount} item{noCondCount === 1 ? '' : 's'} with no condition</Text>
         )}
         <TouchableOpacity
           style={[rvStyles.pfBtn, (pfRunning || reviewRooms.length === 0) && { opacity: 0.6 }]}
@@ -1108,7 +1338,7 @@ export default function PropertyOverviewScreen() {
         <View style={[rvStyles.screen, { paddingTop: insets.top }]}>
           <View style={rvStyles.header}>
             <Text style={rvStyles.title}>Review Report</Text>
-            <Text style={rvStyles.subtitle}>Check all items and photos before finalising. Highlighted items are unfilled.</Text>
+            <Text style={rvStyles.subtitle}>Check all items and photos before finalising. Highlighted items need a look.</Text>
             {renderProofreadBar()}
           </View>
           <ScrollView ref={rvScrollRef} style={rvStyles.scroll} contentContainerStyle={rvStyles.scrollContent}>
@@ -1132,7 +1362,8 @@ export default function PropertyOverviewScreen() {
                     <TouchableOpacity
                       key={ii}
                       activeOpacity={0.6}
-                      style={[rvStyles.itemRow, item.isEmpty && rvStyles.itemEmpty,
+                      style={[rvStyles.itemRow, (item.isEmpty || openIssues(room, item).length > 0
+                                 || (!item.cond && !item.subs.length && !item.noCondition)) && rvStyles.itemEmpty,
                                ii === room.items.length - 1 && rvStyles.itemLast]}
                       onPress={() => goToItem(room, item.itemId)}
                     >
@@ -1140,8 +1371,15 @@ export default function PropertyOverviewScreen() {
                         <Text style={rvStyles.itemLabel}>{item.label}</Text>
                         <Text style={rvStyles.itemEditHint}>Edit ›</Text>
                       </View>
-                      {item.isEmpty && !item.subs?.length
+                      {item.isEmpty
                         ? <Text style={rvStyles.itemMissing}>⚠ Not filled</Text>
+                        : item.fields
+                        ? item.fields.map(f => (
+                            <View key={f.key} style={rvStyles.fieldBlock}>
+                              <Text style={rvStyles.fieldLabel}>{f.label}</Text>
+                              <Text style={rvStyles.itemCond}>{f.value || '—'}</Text>
+                            </View>
+                          ))
                         : <>
                             {!!item.desc && (
                               <View style={rvStyles.fieldBlock}>
@@ -1154,6 +1392,9 @@ export default function PropertyOverviewScreen() {
                                 <Text style={rvStyles.fieldLabel}>Condition</Text>
                                 <Text style={rvStyles.itemCond}>{item.cond}</Text>
                               </View>
+                            )}
+                            {!item.cond && !item.subs.length && !item.noCondition && (
+                              <Text style={rvStyles.itemMissing}>⚠ No condition</Text>
                             )}
                             {item.subs && item.subs.length > 0 && (
                               <View style={rvStyles.subsBlock}>
@@ -1696,4 +1937,6 @@ const rvStyles = StyleSheet.create({
   sugAcceptText:  { fontSize: font.sm, fontWeight: '700', color: '#fff' },
   sugDismiss: { paddingVertical: 7, paddingHorizontal: 16, borderRadius: radius.md, borderWidth: 1, borderColor: colors.borderDark, backgroundColor: colors.background },
   sugDismissText: { fontSize: font.sm, fontWeight: '600', color: colors.textMid },
+  emptyCard:   { backgroundColor: '#fff7ed', borderColor: '#fdba74' },
+  emptyDelete: { paddingVertical: 7, paddingHorizontal: 16, borderRadius: radius.md, backgroundColor: colors.danger },
 })

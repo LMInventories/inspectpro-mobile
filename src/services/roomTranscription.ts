@@ -18,6 +18,7 @@ import { useToastStore } from '../stores/toastStore'
 import { runInForegroundService } from './foregroundService'
 import { mimeTypeForUri } from '../utils/audioMime'
 import { probe } from '../hooks/useNetworkStatus'
+import { fillFixed, readFixed, loadPreviousReport } from './fixedSections'
 
 export type RoomJobItem = {
   id: string
@@ -82,13 +83,20 @@ function isDuplicateSub(subs: any[], sub: any): boolean {
     normLine(s.condition   || '') === normLine(sub.condition   || ''))
 }
 
-// Only "please delete" on its own counts as a delete, so ordinary dictation is never misread.
-function isNoneSeen(fields: Record<string, any>): boolean {
+// Items are only ever removed when the clerk actually said "Please Delete". The AI marking an
+// item for deletion is not enough: the words have to be in the transcript, and check-out reports
+// never lose items.
+const PLEASE_DELETE_RE = /\bplease[\s,.\-–—]*delete/i
+
+export const saidPleaseDelete = (transcript?: string) => PLEASE_DELETE_RE.test(transcript || '')
+
+// An item whose whole dictation came back as just "please delete" is a delete too.
+function isBareDelete(fields: Record<string, any>): boolean {
   const text = [fields.description, fields.condition].filter(Boolean).join(' ').toLowerCase().trim()
-  return text === 'please delete'
+  return text.replace(/[.!]+$/, '') === 'please delete'
 }
 
-type FillResult = { changed: boolean; summary: string }
+type FillResult = { changed: boolean; summary: string; logged?: boolean }
 
 // Rooms: description / condition (check-in) or checkOutCondition (check-out), sub-items, deletes.
 export function applyRoomFill(
@@ -100,9 +108,18 @@ export function applyRoomFill(
   let changed = false
   let subItemsCreated = 0
   const deletedItems: string[] = []
+  const mayDelete = !isCheckOut && saidPleaseDelete(transcript)
+  let keptItems = 0   // marked for deletion without "please delete" - left exactly as they were
 
-  for (const [itemId, fields] of Object.entries(filled)) {
-    if ((fields as any)._delete === true || isNoneSeen(fields)) {
+  for (const [itemId, rawFields] of Object.entries(filled)) {
+    let fields = rawFields
+    const wantsDelete = fields._delete === true || isBareDelete(fields)
+    if (wantsDelete && !mayDelete) {
+      const { _delete, ...rest } = fields
+      fields = rest
+      if (isBareDelete(fields) || Object.keys(fields).length === 0) { keptItems++; continue }
+    }
+    if (wantsDelete && mayDelete) {
       if (rd[sectionKey][String(itemId)]) delete rd[sectionKey][String(itemId)]
       if (rd[sectionKey]['_extra']) {
         rd[sectionKey]['_extra'] = rd[sectionKey]['_extra'].filter((e: any) => e._eid !== itemId)
@@ -175,10 +192,11 @@ export function applyRoomFill(
   }
 
   const parts: string[] = []
-  const filledCount = Object.keys(filled).length - deletedItems.length
+  const filledCount = Object.keys(filled).length - deletedItems.length - keptItems
   if (filledCount > 0) parts.push(`${filledCount} item${filledCount !== 1 ? 's' : ''} filled`)
   if (subItemsCreated > 0) parts.push(`${subItemsCreated} sub-item${subItemsCreated !== 1 ? 's' : ''} created`)
-  if (deletedItems.length > 0) parts.push(`${deletedItems.length} removed (none seen)`)
+  if (deletedItems.length > 0) parts.push(`${deletedItems.length} deleted (please delete)`)
+  if (keptItems > 0) parts.push(`${keptItems} not deleted`)
 
   // Room-mode log entry so admins can review the full transcript + fill
   if (transcript) {
@@ -196,32 +214,65 @@ export function applyRoomFill(
   return { changed, summary: parts.join(' · ') }
 }
 
-// Fixed sections (meter readings, keys, ...): field names vary by section type.
+// Fixed sections (meter readings, keys, ...): field names vary by section type. Dictation fills
+// empty fields and replaces values carried over from the previous report; anything entered during
+// this inspection is left alone.
 export function applyFixedFill(
   rd: any, sectionKey: string, filled: Record<string, Record<string, any>>,
+  opts: {
+    inspectionId: number; previous: any
+    isCheckOut: boolean; transcript?: string; sectionName?: string; sectionType?: string; itemNames?: Record<string, string>
+  },
 ): FillResult {
   if (!rd[sectionKey]) rd[sectionKey] = {}
   let changed = false
   const deletedItems: string[] = []
-  for (const [itemId, fields] of Object.entries(filled)) {
-    if ((fields as any)._delete === true) {
+  const mayDelete = !opts.isCheckOut && saidPleaseDelete(opts.transcript)
+  let keptItems = 0
+  let keptFields = 0
+  // What the AI actually put into the report, and what was left because the field had content
+  const applied: Record<string, Record<string, any>> = {}
+  const notApplied: Record<string, Record<string, any>> = {}
+  for (const [itemId, rawFields] of Object.entries(filled)) {
+    const { _delete, ...fields } = rawFields
+    if (_delete === true && !mayDelete && Object.keys(fields).length === 0) { keptItems++; continue }
+    if (_delete === true && mayDelete) {
       if (!rd[sectionKey]['_hidden']) rd[sectionKey]['_hidden'] = []
       if (!rd[sectionKey]['_hidden'].includes(itemId)) rd[sectionKey]['_hidden'].push(itemId)
       deletedItems.push(itemId)
       changed = true
       continue
     }
-    if (!rd[sectionKey][itemId]) rd[sectionKey][itemId] = {}
-    const row = rd[sectionKey][itemId]
     for (const [fieldKey, value] of Object.entries(fields)) {
-      if (value && !row[fieldKey]) { row[fieldKey] = value; changed = true }
+      if (!value) continue
+      const wrote = fillFixed(rd, sectionKey, itemId, fieldKey, value, opts)
+      if (wrote) changed = true
+      else if (readFixed(rd[sectionKey], itemId, fieldKey) !== value) keptFields++
+      const target = wrote ? applied : notApplied
+      target[itemId] = {
+        name: opts.itemNames?.[itemId] || itemId, ...target[itemId],
+        [fieldKey]: wrote ? readFixed(rd[sectionKey], itemId, fieldKey) : value,
+      }
     }
   }
-  const filledCount = Object.keys(filled).length - deletedItems.length
+  // Logged like room fills, so the admin export and the learning agent see fixed sections too
+  let logged = false
+  if (opts.transcript) {
+    if (!rd._transcriptionLog) rd._transcriptionLog = []
+    rd._transcriptionLog.push({
+      mode: 'room', timestamp: new Date().toISOString(), room: opts.sectionName,
+      sectionKey, sectionType: opts.sectionType, transcript: opts.transcript, filled: applied,
+      ...(Object.keys(notApplied).length ? { notApplied } : {}),
+    })
+    logged = true
+  }
+  const filledCount = Object.keys(filled).length - deletedItems.length - keptItems
   const parts: string[] = []
   if (filledCount > 0) parts.push(`${filledCount} item${filledCount !== 1 ? 's' : ''} filled`)
   if (deletedItems.length > 0) parts.push(`${deletedItems.length} deleted`)
-  return { changed, summary: parts.join(', ') }
+  if (keptFields > 0) parts.push(`${keptFields} field${keptFields !== 1 ? 's' : ''} kept as already entered`)
+  if (keptItems > 0) parts.push(`${keptItems} not deleted`)
+  return { changed, summary: parts.join(', '), logged }
 }
 
 // ── Job runner ────────────────────────────────────────────────────────────────
@@ -295,6 +346,9 @@ async function runJob(key: string): Promise<void> {
       return   // clips stay saved so it can be retried
     }
 
+    const isFixed = sectionType !== 'room'
+    const previous = isFixed ? await loadPreviousReport(getLocalInspection(inspectionId)) : null
+
     // Fresh read: the clerk may have kept editing (this or another room) while this ran.
     const fresh = getLocalInspection(inspectionId)
     const rd = fresh?.report_data ? JSON.parse(fresh.report_data) : {}
@@ -303,10 +357,12 @@ async function runJob(key: string): Promise<void> {
     for (const it of items) itemNames[String(it.id)] = it.name
     const result = sectionType === 'room'
       ? applyRoomFill(rd, sectionKey, filled, { isCheckOut, sectionName, itemNames, transcript, ambiguous: ambiguous_commands })
-      : applyFixedFill(rd, sectionKey, filled)
+      : applyFixedFill(rd, sectionKey, filled, {
+          inspectionId, previous, isCheckOut, transcript, sectionName, sectionType, itemNames,
+        })
 
+    if (result.changed || result.logged) useInspectionStore.getState().setReportData(inspectionId, rd)
     if (result.changed) {
-      useInspectionStore.getState().setReportData(inspectionId, rd)
       useToastStore.getState().showToast(`✨ ${result.summary || 'Filled'} in ${sectionName}.`)
     } else {
       useToastStore.getState().showToast(`${sectionName}: already filled - existing content preserved.`, 'info')
