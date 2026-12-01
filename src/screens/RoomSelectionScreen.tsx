@@ -25,23 +25,8 @@ const SCREEN_H    = Dimensions.get('window').height
 const SCROLL_EDGE = 100   // px from top/bottom to trigger auto-scroll
 const SCROLL_STEP = 6     // px per ~16ms scroll frame
 
-function inferType(cols: string[]): string {
-  const c = cols || []
-  if (c.includes('reading'))                                                   return 'meter_readings'
-  if (c.includes('cleanliness'))                                               return 'cleaning_summary'
-  // answer-based checks must come before condition/description
-  if (c.includes('name') && c.includes('answer') && c.includes('question'))   return 'fire_door_safety'
-  if (c.includes('answer') && c.includes('question'))                         return 'smoke_alarms'
-  if (c.includes('answer') && c.includes('description'))                      return 'health_safety'
-  if (c.includes('answer') && c.includes('name'))                             return 'smoke_alarms'
-  if (c.includes('condition'))                                                 return 'condition_summary'
-  if (c.includes('description'))                                               return 'keys'
-  return 'condition_summary'
-}
-
-
-
 import { useRoomTranscriptionStore } from '../services/roomTranscription'
+import { buildFixedSections } from '../services/fixedSections'
 
 export default function RoomSelectionScreen() {
   const navigation = useNavigation<Nav>()
@@ -187,14 +172,7 @@ export default function RoomSelectionScreen() {
           console.warn('[RoomSelection] No cached fixed sections and no connection.')
         }
       }
-      const fixed = rawFixed
-        .filter((s: any) => s.enabled !== false)
-        .map((s: any, secIdx: number) => ({
-          ...s,
-          sectionKey: `fs_${secIdx}_${s.name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
-          type: inferType(s.columns || []),
-          secIdx,
-        }))
+      const fixed = buildFixedSections(rawFixed)
       setFixedSections(fixed)
 
       if (tmplData) {

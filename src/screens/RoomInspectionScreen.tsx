@@ -22,6 +22,7 @@ import type { RootStackParamList } from '../../App'
 import { useInspectionStore } from '../stores/inspectionStore'
 import { useAuthStore } from '../stores/authStore'
 import { saveAudioRecording, getAudioRecordingsForItem, getLocalInspection, updateTranscription, getCachedJSON, setCachedJSON, getCachedTemplate, templateIsComplete } from '../services/database'
+import { readFixed, writeFixed, fillFixed, loadPreviousReport } from '../services/fixedSections'
 import { setCameraTarget, processPendingPhotos, clearCameraTarget } from '../services/cameraStore'
 import AudioRecorderWidget from '../components/AudioRecorderWidget'
 import ReportTextInput from '../components/ReportTextInput'
@@ -724,6 +725,7 @@ export default function RoomInspectionScreen() {
 
   function getField(itemId: string, field: string) {
     const rd = getReportData()
+    if (sectionType_ !== 'room') return readFixed(rd[sectionKey], String(itemId), field)
     return rd[sectionKey]?.[String(itemId)]?.[field] ?? ''
   }
 
@@ -739,7 +741,8 @@ export default function RoomInspectionScreen() {
       : {}
     if (!rd[sectionKey]) rd[sectionKey] = {}
     if (!rd[sectionKey][String(itemId)]) rd[sectionKey][String(itemId)] = {}
-    rd[sectionKey][String(itemId)][field] = value
+    if (sectionType_ !== 'room') writeFixed(rd, sectionKey, String(itemId), field, value, inspectionId)
+    else rd[sectionKey][String(itemId)][field] = value
 
     // When checkOutCondition is edited: drop saved action condition-links that no
     // longer appear as lines in the new text, so the actions modal stays consistent
@@ -1069,6 +1072,11 @@ export default function RoomInspectionScreen() {
         if (match?.id) updateTranscription(match.id, result.transcript)
       }
 
+      // Fixed sections compare against the previous report. Loaded before the fresh read below, as
+      // it may need the network and the clerk can keep typing meanwhile.
+      const previous = sectionType_ !== 'room'
+        ? await loadPreviousReport(await getLocalInspection(inspectionId)) : null
+
       // Read fresh from DB *after* the API call so any edits the user made while
       // waiting for the AI response are preserved — not overwritten by a stale read
       // taken before the network request started.
@@ -1236,6 +1244,7 @@ export default function RoomInspectionScreen() {
       }
 
       let changed = false
+      const fixedApplied: Record<string, string> = {}   // fixed sections: what went into the report
       if (sectionType_ === 'room') {
         if (forceNormalMode) {
           // Additional Items — description/checkOutCondition live inline on the
@@ -1280,25 +1289,34 @@ export default function RoomInspectionScreen() {
         // Mark as transcribed so later room passes skip this item unless the
         // clerk explicitly amends it (mirrors handleRoomTranscribed).
         if (changed && !row._transcribed) row._transcribed = true
-      } else if (sectionType_ === 'meter_readings') {
-        if (result.locationSerial && !row.locationSerial) { row.locationSerial = result.locationSerial; changed = true }
-        if (result.reading        && !row.reading)        { row.reading        = result.reading;        changed = true }
-      } else if (sectionType_ === 'keys') {
-        if (shouldWrite('description', result.description, row.description)) {
-          row.description = computeValue('description', result.description, row.description); changed = true
-        }
-      } else if (sectionType_ === 'condition_summary') {
-        if (shouldWrite('condition', result.condition, row.condition)) {
-          row.condition = computeValue('condition', result.condition, row.condition); changed = true
-        }
-      } else if (sectionType_ === 'cleaning_summary') {
-        const cn = result.cleanlinessNotes || result.notes
-        if (shouldWrite('cleanlinessNotes', cn, row.cleanlinessNotes)) {
-          row.cleanlinessNotes = computeValue('cleanlinessNotes', cn, row.cleanlinessNotes); changed = true
-        }
       } else {
-        if (shouldWrite('notes', result.notes, row.notes)) {
-          row.notes = computeValue('notes', result.notes, row.notes); changed = true
+        // Fixed sections: "Amend" replaces and "Add" appends; otherwise dictation fills empty
+        // fields and replaces values carried over from the previous report
+        const ctx = { inspectionId, previous }
+        const fill = (field: string, value: string) => {
+          if (!value) return
+          const key = String(itemId)
+          if (editMode === 'overwrite' || editMode === 'append') {
+            if (editField !== null && editField !== field) return
+            const existing = readFixed(rd[sectionKey], key, field)
+            writeFixed(rd, sectionKey, key, field, computeValue(field, value, existing), inspectionId)
+          } else if (!fillFixed(rd, sectionKey, key, field, value, ctx)) {
+            return
+          }
+          fixedApplied[field] = readFixed(rd[sectionKey], key, field)
+          changed = true
+        }
+        if (sectionType_ === 'meter_readings') {
+          fill('locationSerial', result.locationSerial)
+          fill('reading', result.reading)
+        } else if (sectionType_ === 'keys') {
+          fill('description', result.description)
+        } else if (sectionType_ === 'condition_summary') {
+          fill('condition', result.condition)
+        } else if (sectionType_ === 'cleaning_summary') {
+          fill('cleanlinessNotes', result.cleanlinessNotes || result.notes)
+        } else {
+          fill('notes', result.notes)
         }
       }
 
@@ -1318,9 +1336,13 @@ export default function RoomInspectionScreen() {
           timestamp:  new Date().toISOString(),
           room:       sectionName,
           item:       itemLabel,
+          itemId:     String(itemId),
+          sectionKey,
+          sectionType: sectionType_,
           transcript: result.transcript,
           ...(editMode !== 'normal' ? { command: editMode, commandField: editField || undefined } : {}),
-          filled:     logFilled,
+          // Fixed sections log only what went in, so an ignored dictation isn't read as a correction
+          filled:     sectionType_ === 'room' ? logFilled : fixedApplied,
         })
         changed = true
       }

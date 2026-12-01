@@ -243,11 +243,16 @@ export const api = {
     inspectionId: number
     roomName: string
     isCheckOut?: boolean
+    supportsMoves?: boolean
+    sectionType?: string
     items: Array<{
       id: string
       name: string
       description: string
       condition: string
+      locationSerial?: string
+      notes?: string
+      cleanlinessNotes?: string
       subs: Array<{ id: string; description: string; condition: string }>
     }>
   }) =>
