@@ -8,7 +8,8 @@
  * its right, with the flash toggle positioned directly below the shutter.
  * The whole widget is draggable — long-press-move or move-threshold drag repositions it.
  *
- * Zoom is a sliding scale (0.6x-5x in 0.1x steps, speed-sensitive) down the right edge of the preview.
+ * Zoom is a sliding scale (0.6x-5x in 0.1x steps, speed-sensitive) down the right edge of the preview;
+ * a 1x button under the shutter eases it back to 1.0x from anywhere on the scale.
  * Press and hold the eye button to "peek": the preview is hidden while held so the Check In report
  * lines underneath can be read, then it comes straight back on release. (A see-through camera needs
  * Android's TextureView, which rotated the preview and shifted it; hold-to-peek keeps the normal view.)
@@ -28,7 +29,7 @@ import { DICTATION_SIDEBAR_W } from './RoomDictationRecorder'
 import { useToastStore } from '../stores/toastStore'
 import { useAuthStore } from '../stores/authStore'
 import ZoomSlider from './ZoomSlider'
-import { zoomRange, xToLens, lensToX, type LensConfig, type LensChoice } from '../utils/zoomScale'
+import { zoomRange, xToLens, lensToX, snapZoom, type LensConfig, type LensChoice } from '../utils/zoomScale'
 
 // Preview dimensions — 50% larger than before
 const PREVIEW_W = 462
@@ -36,6 +37,9 @@ const PREVIEW_H = 347
 
 // Shutter button — same diameter as the Record button in the sidebar (62 px)
 const SHUTTER_SIZE = 62
+
+// 1x zoom-reset button height (shorter than the other side buttons)
+const RESET_H = 36
 
 // Horizontal gap between preview right edge and shutter centre area
 const SHUTTER_MARGIN = 14
@@ -142,12 +146,40 @@ function FloatingCameraPreview({ inspectionId, onCapture }: Props) {
   const activeZoom = lens.zoom
   const zoomX = lensCfg ? lensToX(lens, lensCfg) : 1
 
+  // Latest lens for the 1x animation's timer callbacks (they outlive the render that started them)
+  const lensRef = useRef(lens)
+  lensRef.current = lens
+
   function setZoomX(x: number) {
     if (!lensCfg) return
     const next = xToLens(x, lensCfg)
     // Crossing between the separate ultra-wide and main cameras swaps the device: remount the view.
-    if (next.ultra !== lens.ultra) setCameraKey(k => k + 1)
+    if (next.ultra !== lensRef.current.ultra) setCameraKey(k => k + 1)
+    lensRef.current = next
     setLens(next)
+  }
+
+  // 1x button: ease back to 1.0x from wherever the slider is, rather than snapping.
+  const resetTimer = useRef<ReturnType<typeof setInterval> | null>(null)
+  const cancelReset = useCallback(() => {
+    if (resetTimer.current) { clearInterval(resetTimer.current); resetTimer.current = null }
+  }, [])
+  useEffect(() => cancelReset, [cancelReset])
+
+  function resetZoom() {
+    if (!lensCfg) return
+    cancelReset()
+    const from = lensToX(lensRef.current, lensCfg)
+    const target = snapZoom(1, range.min, range.max)
+    if (from === target) return
+    const STEPS = 8
+    let i = 0
+    resetTimer.current = setInterval(() => {
+      i += 1
+      const t = 1 - Math.pow(1 - i / STEPS, 2)   // ease-out
+      setZoomX(i >= STEPS ? target : snapZoom(from + (target - from) * t, range.min, range.max))
+      if (i >= STEPS) cancelReset()
+    }, 25)
   }
 
   // ── Visual feedback ────────────────────────────────────────────────────────
@@ -317,7 +349,7 @@ function FloatingCameraPreview({ inspectionId, onCapture }: Props) {
               min={range.min}
               max={range.max}
               length={ZOOM_TRACK}
-              onChange={setZoomX}
+              onChange={x => { cancelReset(); setZoomX(x) }}
               style={styles.zoomSlider}
             />
           )}
@@ -335,6 +367,19 @@ function FloatingCameraPreview({ inspectionId, onCapture }: Props) {
             </TouchableOpacity>
           </Animated.View>
         </View>
+        {range.max > range.min && (
+          <View style={styles.resetPositioned}>
+            <TouchableOpacity
+              style={[styles.resetBtn, zoomX === 1 && styles.flashBtnActive]}
+              onPress={resetZoom}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel="Reset zoom to 1x"
+            >
+              <Text style={[styles.flashBtnText, zoomX === 1 && styles.flashBtnTextActive]}>1x</Text>
+            </TouchableOpacity>
+          </View>
+        )}
         <View style={styles.peekPositioned}>
           <TouchableOpacity
             style={[styles.flashBtn, peek && styles.flashBtnActive]}
@@ -425,8 +470,26 @@ const styles = StyleSheet.create({
     top: '50%',
     left: 0,
     right: 0,
+    // Below the 1x button (RESET_H + gaps) rather than directly under the shutter
+    marginTop: SHUTTER_SIZE / 2 + 10 + RESET_H + 10,
+    alignItems: 'center',
+  },
+  // 1x zoom reset: directly below the shutter, ahead of the flash toggle
+  resetPositioned: {
+    position: 'absolute',
+    top: '50%',
+    left: 0,
+    right: 0,
     marginTop: SHUTTER_SIZE / 2 + 10,
     alignItems: 'center',
+  },
+  resetBtn: {
+    width: SHUTTER_SIZE,
+    height: RESET_H,
+    borderRadius: 12,
+    backgroundColor: 'rgba(0,0,0,0.4)',
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   shutter: {
     width: SHUTTER_SIZE,
