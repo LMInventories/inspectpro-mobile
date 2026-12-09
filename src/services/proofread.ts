@@ -73,6 +73,9 @@ export type ProofreadSession = {
   checked: Record<string, string>
   dismissed: string[]               // suggestionKey()s the clerk dismissed - never show these again
   flagsDismissed: string[]          // empty-item and fixed-section check cards the clerk dismissed
+  // Review Report scroll offset when the clerk left to edit an item; restored (once) when Review
+  // re-opens so they carry on where they were instead of scrolling back down from the top.
+  scrollY?: number
 }
 
 const sessions = new Map<number, ProofreadSession>()

@@ -104,6 +104,9 @@ export default function PropertyOverviewScreen() {
   // Used by the up/down arrows on each suggestion
   const rvScrollRef = useRef<ScrollView>(null)
   const rvContentRef = useRef<View>(null)
+  // Review Report scroll memory: current offset, and an offset still to be restored on re-open.
+  const rvScrollY = useRef(0)
+  const rvRestoreY = useRef<number | null>(null)
   const sugRefs = useRef(new Map<string, View>())
   const [showSignature, setShowSignature] = useState(false)
   // sigStep: 'clerk' | 'tenant'
@@ -470,14 +473,25 @@ export default function PropertyOverviewScreen() {
     // Keep earlier proofread suggestions the clerk hasn't actioned. Only drop the ones the report
     // has since made impossible to apply (room/item gone, or the flagged wording was edited away).
     setPfSuggestions(prev => reconcileSuggestions(rooms, prev))
+    // Coming back from editing an item: resume at the saved spot (restored once content has laid out).
+    const sess = getSession(inspectionId)
+    rvRestoreY.current = sess.scrollY && sess.scrollY > 0 ? sess.scrollY : null
+    rvScrollY.current = rvRestoreY.current ?? 0
+    sess.scrollY = undefined
     setShowReview(true)
+  }
+
+  // Close Review to go and edit something, remembering how far down the clerk had got.
+  function leaveReviewToEdit() {
+    getSession(inspectionId).scrollY = rvScrollY.current
+    setShowReview(false)
   }
 
   // Deep-link from a Review Report row straight to that item (or sub-item) in
   // the room editor, so a flagged/incomplete item can be fixed without hunting
   // for it in the room's full item list.
   function goToItem(room: ReviewRoom, itemId: string, subId?: string) {
-    setShowReview(false)
+    leaveReviewToEdit()
     navigation.navigate('RoomInspection', {
       inspectionId,
       sectionKey: room.sectionKey,
@@ -1341,7 +1355,21 @@ export default function PropertyOverviewScreen() {
             <Text style={rvStyles.subtitle}>Check all items and photos before finalising. Highlighted items need a look.</Text>
             {renderProofreadBar()}
           </View>
-          <ScrollView ref={rvScrollRef} style={rvStyles.scroll} contentContainerStyle={rvStyles.scrollContent}>
+          <ScrollView
+            ref={rvScrollRef}
+            style={rvStyles.scroll}
+            contentContainerStyle={rvStyles.scrollContent}
+            scrollEventThrottle={16}
+            onScroll={e => { rvScrollY.current = e.nativeEvent.contentOffset.y }}
+            onScrollBeginDrag={() => { rvRestoreY.current = null }}
+            onContentSizeChange={(_w, h) => {
+              const y = rvRestoreY.current
+              if (y !== null && h > y) {
+                rvRestoreY.current = null
+                rvScrollRef.current?.scrollTo({ y, animated: false })
+              }
+            }}
+          >
             <View ref={rvContentRef} collapsable={false}>
             {reviewRooms.length === 0 ? (
               <Text style={rvStyles.noData}>No room data recorded yet. Complete the inspection first.</Text>
@@ -1436,7 +1464,7 @@ export default function PropertyOverviewScreen() {
             <TouchableOpacity
               style={rvStyles.btnEdit}
               onPress={() => {
-                setShowReview(false)
+                leaveReviewToEdit()
                 navigation.navigate('RoomSelection', { inspectionId })
               }}
             >
